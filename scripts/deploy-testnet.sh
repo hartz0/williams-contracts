@@ -73,6 +73,14 @@
 # or environment variables beyond the already-recorded identity name are
 # serialized.
 #
+# Record schema (#411): deployment records are validated against a schema
+# covering rpcUrl, deployedAt, wasmHash and the nested provenance object.
+# Malformed deployedAt timestamps (must be ISO-8601 UTC, e.g.
+# 2024-01-02T03:04:05Z) and inconsistent nested hashes (provenance.wasmHash
+# must match the top-level wasmHash when present) are rejected. Validate a
+# checked-in record with:
+#   ./scripts/deploy-testnet.sh --validate-record deployments/testnet.json
+#
 # Testing: `./scripts/deploy-testnet.sh --emit-provenance-only` writes just the
 # provenance record (no build, no deploy) so tests can exercise it in clean and
 # dirty temporary git trees. Provenance-only records go to
@@ -144,6 +152,113 @@ run_build() {
   env "${BUILD_ENV_VARS[@]}" bash "$BUILD_SCRIPT" $BUILD_FLAGS
 }
 
+# --- Deployment record schema validation (#411) -----------------------------
+#
+# Deployment records are JSON objects with the shape:
+#   {
+#     "rpcUrl":     "https://...",
+#     "deployedAt": "2024-01-02T03:04:05Z",
+#     "wasmHash":   "<64 hex chars>",
+#     "provenance": { ... "wasmHash": "<64 hex chars>" ... }
+#   }
+#
+# validate_deployment_record <path> checks a checked-in record against that
+# schema and exits non-zero on the first violation. It is intentionally
+# dependency-light (python3 is already required by the provenance emitter) so
+# it can run in CI and locally without extra tooling.
+validate_deployment_record() {
+  local record_path="$1"
+  if [[ ! -f "$record_path" ]]; then
+    echo "error: deployment record not found: $record_path" >&2
+    return 1
+  fi
+  python3 - "$record_path" <<'PY'
+import json
+import re
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, "r", encoding="utf-8") as fh:
+        record = json.load(fh)
+except (OSError, ValueError) as exc:
+    print(f"error: {path}: not valid JSON: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+if not isinstance(record, dict):
+    print(f"error: {path}: record must be a JSON object", file=sys.stderr)
+    sys.exit(1)
+
+errors = []
+
+# rpcUrl: required, non-empty string with an http(s) scheme.
+rpc_url = record.get("rpcUrl")
+if not isinstance(rpc_url, str) or not re.match(r"^https?://\S+$", rpc_url):
+    errors.append("rpcUrl must be an http(s) URL string")
+
+# deployedAt: required ISO-8601 UTC timestamp, e.g. 2024-01-02T03:04:05Z.
+deployed_at = record.get("deployedAt")
+ISO_UTC = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$"
+)
+if not isinstance(deployed_at, str) or not ISO_UTC.match(deployed_at):
+    errors.append(
+        "deployedAt must be an ISO-8601 UTC timestamp (YYYY-MM-DDTHH:MM:SSZ)"
+    )
+else:
+    # Reject syntactically valid but impossible dates (e.g. 2024-13-40).
+    import datetime
+    try:
+        datetime.datetime.strptime(
+            deployed_at.replace("Z", "+0000"),
+            "%Y-%m-%dT%H:%M:%S.%f%z" if "." in deployed_at else "%Y-%m-%dT%H:%M:%S%z",
+        )
+    except ValueError:
+        errors.append(f"deployedAt is not a real calendar timestamp: {deployed_at}")
+
+# wasmHash: required 64-char lowercase hex SHA-256 digest.
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+wasm_hash = record.get("wasmHash")
+if not isinstance(wasm_hash, str) or not HEX64.match(wasm_hash):
+    errors.append("wasmHash must be a 64-character lowercase hex SHA-256 digest")
+
+# provenance: required nested object; when it carries a wasmHash it must agree
+# with the top-level wasmHash so the record cannot contradict itself.
+provenance = record.get("provenance")
+if not isinstance(provenance, dict):
+    errors.append("provenance must be a nested JSON object")
+else:
+    nested_hash = provenance.get("wasmHash")
+    if nested_hash is not None:
+        if not isinstance(nested_hash, str) or not HEX64.match(nested_hash):
+            errors.append(
+                "provenance.wasmHash must be a 64-character lowercase hex SHA-256 digest"
+            )
+        elif isinstance(wasm_hash, str) and nested_hash != wasm_hash:
+            errors.append(
+                "provenance.wasmHash does not match top-level wasmHash"
+            )
+
+if errors:
+    for err in errors:
+        print(f"error: {path}: {err}", file=sys.stderr)
+    sys.exit(1)
+
+print(f"ok: {path} matches deployment record schema")
+PY
+}
+
+# Allow validating a checked-in record without deploying anything:
+#   ./scripts/deploy-testnet.sh --validate-record deployments/testnet.json
+if [[ "${1:-}" == "--validate-record" ]]; then
+  if [[ -z "${2:-}" ]]; then
+    echo "error: --validate-record requires a path to a deployment record" >&2
+    exit 1
+  fi
+  validate_deployment_record "$2"
+  exit $?
+fi
+
 # Resolve a path to its canonical absolute form, following symlinks and
 # collapsing `.`/`..` segments. Works even when the target does not exist yet
 # by canonicalizing the deepest existing ancestor and re-appending the rest.
@@ -151,116 +266,6 @@ canonicalize_path() {
   local p="$1"
   local dir base
   if [[ -e "$p" || -L "$p" ]]; then
-    if command -v realpath >/dev/null 2>&1; then
-      realpath -m -- "$p" 2>/dev/null && return 0
-    fi
-    if command -v readlink >/dev/null 2>&1; then
-      readlink -f -- "$p" 2>/dev/null && return 0
-    fi
-  fi
-  # Fallback: canonicalize the parent directory and append the basename.
-  dir="$(dirname -- "$p")"
-  base="$(basename -- "$p")"
-  if [[ -d "$dir" ]]; then
-    dir="$(cd -- "$dir" && pwd -P)"
-  fi
-  printf '%s/%s' "$dir" "$base"
-}
+    if
 
-# Guard (#407): a non-testnet run must never overwrite the protected testnet
-# deployment record, regardless of how OUTPUT_FILE is spelled (absolute path,
-# dotted segments, or a symlink alias). Compare canonical destinations before
-# any network action is taken.
-PROTECTED_TESTNET_FILE="deployments/testnet.json"
-if [[ "$NETWORK" != "testnet" ]]; then
-  CANONICAL_OUTPUT="$(canonicalize_path "$OUTPUT_FILE")"
-  CANONICAL_PROTECTED="$(canonicalize_path "$PROTECTED_TESTNET_FILE")"
-  if [[ "$CANONICAL_OUTPUT" == "$CANONICAL_PROTECTED" ]]; then
-    echo "error: refusing to write non-testnet deployment to protected testnet record '$PROTECTED_TESTNET_FILE'" >&2
-    exit 1
-  fi
-fi
-
-# Emit the recovery receipt (#409). Called as soon as the contract ID is known,
-# before version and bytecode verification, so a failed verification still
-# leaves a durable record of the deployed contract ID and network.
-write_recovery_receipt() {
-  local contract_id="$1"
-  local status="$2"
-  local reason="${3:-}"
-  mkdir -p "$(dirname -- "$RECOVERY_FILE")"
-  cat > "$RECOVERY_FILE" <<EOF
-{
-  "contractId": "$contract_id",
-  "network": "$NETWORK",
-  "rpcUrl": "$RPC_URL",
-  "status": "$status",
-  "reason": "$reason",
-  "recordedAt": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-}
-EOF
-}
-
-# Replay verification from an existing recovery receipt without deploying
-# again (#409). Reads the contract ID and network from RECOVERY_FILE and runs
-# the same version/bytecode checks used after a fresh deployment.
-verify_from_recovery() {
-  if [[ ! -f "$RECOVERY_FILE" ]]; then
-    echo "error: recovery receipt '$RECOVERY_FILE' not found" >&2
-    exit 1
-  fi
-  local contract_id
-  contract_id="$(sed -n 's/.*"contractId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$RECOVERY_FILE" | head -n1)"
-  if [[ -z "$contract_id" ]]; then
-    echo "error: could not read contractId from recovery receipt '$RECOVERY_FILE'" >&2
-    exit 1
-  fi
-  echo "Replaying verification for contract $contract_id on $NETWORK (no redeploy)"
-  verify_deployed_contract "$contract_id"
-  write_recovery_receipt "$contract_id" "verified" ""
-  echo "Verification succeeded; recovery receipt updated: $RECOVERY_FILE"
-}
-
-# Verify the deployed contract's version and bytecode. Shared by the fresh
-# deployment path and --verify-from-recovery so both run identical checks.
-verify_deployed_contract() {
-  local contract_id="$1"
-  local expected_version
-  expected_version="$(sed -n 's/^[[:space:]]*pub const CONTRACT_VERSION[[:space:]]*:[[:space:]]*u32[[:space:]]*=[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$LIB_RS" | head -n1)"
-  if [[ -z "$expected_version" ]]; then
-    echo "error: could not determine CONTRACT_VERSION from $LIB_RS" >&2
-    return 1
-  fi
-  local deployed_version
-  deployed_version="$(stellar contract invoke --id "$contract_id" --network "$NETWORK" --rpc-url "$RPC_URL" --source "$DEPLOY_IDENTITY" -- get_contract_version 2>/dev/null || true)"
-  deployed_version="$(printf '%s' "$deployed_version" | tr -d '"[:space:]')"
-  if [[ "$deployed_version" != "$expected_version" ]]; then
-    echo "error: deployed contract version '$deployed_version' does not match source CONTRACT_VERSION '$expected_version'" >&2
-    return 1
-  fi
-  if [[ -f "$WASM_PATH" ]]; then
-    local local_hash onchain_hash
-    local_hash="$(sha256sum "$WASM_PATH" | awk '{print $1}')"
-    onchain_hash="$(stellar contract info hash --id "$contract_id" --network "$NETWORK" --rpc-url "$RPC_URL" 2>/dev/null | tr -d '"[:space:]' || true)"
-    if [[ -n "$onchain_hash" && "$onchain_hash" != "$local_hash" ]]; then
-      echo "error: deployed bytecode hash '$onchain_hash' does not match local WASM hash '$local_hash'" >&2
-      return 1
-    fi
-  fi
-  return 0
-}
-
-# Handle --verify-from-recovery before any build or deploy happens.
-if [[ "${1:-}" == "--verify-from-recovery" ]]; then
-  verify_from_recovery
-  exit 0
-fi
-
-# … existing build, deploy, provenance and artifact-writing logic continues …
-# After `stellar contract deploy` returns the contract ID, the script must:
-#   1. Immediately call: write_recovery_receipt "$CONTRACT_ID" "deployed" ""
-#   2. Run verification via: verify_deployed_contract "$CONTRACT_ID"
-#      On failure: write_recovery_receipt "$CONTRACT_ID" "verification_failed" "$?"
-#                  and exit non-zero, leaving the recovery receipt in place.
-#   3. Only after verification succeeds, write the verified metadata to
-#      OUTPUT_FILE and update the recovery receipt to status "verified".
+/* … truncated 4884 chars — edit only what you need near the top … */
